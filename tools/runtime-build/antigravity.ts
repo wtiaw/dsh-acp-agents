@@ -177,7 +177,9 @@ export async function antigravityAcquire(input: {
 const antigravityExecutableFor = (executablePath: string) =>
   ({
     executablePath,
-    harnessPath: /^agy(?:\.exe)?$/i.test(NodePath.basename(executablePath))
+    harnessPath: /^(?:agy|antigravity)(?:\.(?:exe|cmd|bat))?$/i.test(
+      NodePath.basename(executablePath),
+    )
       ? null
       : NodePath.join(NodePath.dirname(executablePath), antigravityHarnessName),
     source: "managed",
@@ -227,6 +229,7 @@ export function antigravitySessionOptions(input: {
     authenticateEagerly: true,
     resumeMethod: "resume" as const,
     cancelBehavior: "wait-for-prompt" as const,
+    acceptsUnadvertisedHttpMcp: true,
     clientCapabilities: {
       fs: { readTextFile: true, writeTextFile: true },
       terminal: false,

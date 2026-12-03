@@ -9,10 +9,10 @@ import { resolveActiveDshAgent } from '../lib/llm-adapter.js';
 import { saveAgentsConfig } from '../lib/presets.js';
 import { runtimeBundle } from '../lib/agent-runtime.js';
 import { registerDelegation, DELEGATION_PROVIDER } from '../lib/delegation.js';
+import { executeDelegation } from '../lib/delegation-runner.js';
 import { AcpTurnExecution } from '../lib/acp-turn.js';
 import { AcpSessionConnection } from '../lib/acp-session.js';
 import { ADD_PROVIDER_CARDS } from '../client-src/utils.js';
-import { allowDesktopConfirm } from './confirm-stub.mjs';
 import { defineToolStub } from './define-tool-stub.mjs';
 
 function mockPreparedConnection(t) {
@@ -255,6 +255,61 @@ test('agent switching seeds context and returning agents receive missed turns', 
   assert.match(attachmentPrompt[0].text, /Attached file: requirements.md/);
 });
 
+test('delegation returns async activation and waits for requested results', async () => {
+  const parent = { id: 'parent', session: { header: { cwd: process.cwd() } } };
+  const ctx = {
+    approval: { policyOf: () => 'never' },
+    sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+  };
+  const child = { childId: 'child', taskId: 'task' };
+  const options = {
+    ctx, parent, signal: new AbortController().signal,
+    preflightDelegate: async () => ({ resolvedCwd: process.cwd(), effectiveModel: 'model' }),
+    delegate: async () => child,
+    tasks: { get: () => ({}) },
+    waitTask: async (_parent, id, timeout) => ({ id, timeout, status: 'completed' }),
+  };
+  assert.deepEqual(await executeDelegation({ ...options, args: { agent: 'target', model: 'model', prompt: 'run', mode: 'async' } }), { settled: false, child });
+  assert.deepEqual(await executeDelegation({ ...options, args: { agent: 'target', model: 'model', prompt: 'run', mode: 'wait', timeout_ms: 4000 } }), {
+    settled: true, value: { id: 'task', timeout: 4000, status: 'completed' },
+  });
+});
+
+test('delegation reconnects before dispatch after a handshake failure', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-delegate-retry-'));
+  const storeFile = path.join(dir, 'acp-agents.json');
+  saveAgentsConfig([{ id: 'reviewer', name: 'Reviewer', command: 'node', enabled: true, allowAsSubagent: true, models: [{ id: 'default' }] }], storeFile);
+  let attempts = 0;
+  let closed = 0;
+  let dispatched = 0;
+  const close = AcpSessionConnection.prototype.close;
+  t.mock.method(AcpSessionConnection.prototype, 'close', async function () {
+    closed += 1;
+    return close.call(this);
+  });
+  t.mock.method(AcpSessionConnection.prototype, 'ensureReady', async function () {
+    attempts += 1;
+    if (attempts === 1) throw new Error('connection EOF');
+    this.api = { getConfigOptions: async () => [], setSessionModel: async () => {} };
+  });
+  const subagents = {
+    getProvider: () => ({}), resolveMaxDepth: () => 2,
+    startActivation: async (spec) => { dispatched += 1; return { childId: spec.childId, result: Promise.resolve({ output: [], stopReason: 'completed' }) }; },
+  };
+  const manager = createAcpAgentsManager({ subagents }, { storeFile });
+  const parent = { id: 'parent', status: 'idle', followup() {}, session: { header: { cwd: dir }, snapshotEvents: () => [], append() {} } };
+  try {
+    const child = await manager.delegate({ agent: 'reviewer', prompt: 'review' }, parent, new AbortController().signal);
+    await child.result;
+    assert.equal(attempts, 3);
+    assert.equal(closed, 1);
+    assert.equal(dispatched, 1);
+  } finally {
+    await manager.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('delegation messages and result notices reach ACP instead of replaying old user input', () => {
   for (const kind of ['agent-message', 'subagent-settled']) {
     assert.equal(extractLatestUserPromptBlocks([message('1', 'user', 'old'), message('2', 'user', 'child task', kind)])[0].text, 'child task');
@@ -312,14 +367,23 @@ test('model settings use the newly selected live catalog and cannot override rou
 
 test('configured agents share one discovery/delegation catalog and preserve parent selection', async (t) => {
   mockPreparedConnection(t);
-  await allowDesktopConfirm(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-config-'));
   const storeFile = path.join(dir, 'acp-agents.json');
   saveAgentsConfig([{ id: 'reviewer', name: 'Reviewer', command: 'node', enabled: true, allowAsSubagent: true, models: [{ id: 'review-model' }], env: { API_KEY: 'test-secret' } }], storeFile);
   const calls = [];
+  const approvalRequests = [];
+  let approvalOutcome = 'rejected';
+  let approvalPolicy = 'ask';
+  let sandboxMode = 'workspace-write';
   const tools = new Map();
   const subagents = { getProvider: () => ({}), resolveMaxDepth: () => 2, startActivation: async (spec) => { calls.push(spec); return { childId: spec.childId, result: Promise.resolve({ output: [], stopReason: 'completed' }) }; }, registerProvider: (provider) => { assert.equal(provider.name, DELEGATION_PROVIDER); return () => {}; } };
-  const ctx = { agents: new Map(), subagents, effect: (fn) => fn(), tools: { register: (definition) => { tools.set(definition.name, definition); return () => {}; } } };
+  const ctx = {
+    agents: new Map(), subagents,
+    approval: { policyOf: () => approvalPolicy, request: async (request) => { approvalRequests.push(request); return approvalOutcome; } },
+    sandboxPolicy: { resolve: () => ({ mode: sandboxMode }) },
+    effect: (fn) => fn(),
+    tools: { register: (definition) => { tools.set(definition.name, definition); return () => {}; } },
+  };
   const manager = createAcpAgentsManager(ctx, { storeFile });
   try {
     registerDelegation(ctx, manager, { defineTool: defineToolStub });
@@ -329,7 +393,12 @@ test('configured agents share one discovery/delegation catalog and preserve pare
     const catalog = await tools.get('acp_agents').execute({}, { agent: parent, signal });
     assert.deepEqual(catalog.agents.map((agent) => agent.id), ['reviewer']);
     assert.ok(!JSON.stringify(catalog).includes('test-secret'));
+    await assert.rejects(tools.get('acp_delegate').execute({ agent: 'reviewer', prompt: 'denied' }, { agent: parent, signal }), /not approved/i);
+    assert.equal(calls.length, 0);
+    assert.equal(approvalRequests[0].toolName, 'acp_delegate');
+    approvalOutcome = 'allowed-once';
     const result = await tools.get('acp_delegate').execute({ agent: 'reviewer', prompt: 'review it' }, { agent: parent, signal });
+    assert.equal(approvalRequests.length, 2);
     assert.equal(result.subagentId, calls[0].childId);
     assert.equal(calls[0].request.agentOptions.provider, 'acp:reviewer');
     assert.equal(calls[0].request.agentOptions.model, 'review-model');
@@ -339,10 +408,15 @@ test('configured agents share one discovery/delegation catalog and preserve pare
     assert.equal(calls[0].agentOptions, calls[0].request.agentOptions);
     assert.equal(calls[0].maxDepth, 2);
     assert.deepEqual(parent.options, { provider: 'native', model: 'main' });
+    sandboxMode = 'danger-full-access';
+    approvalPolicy = 'never';
+    const unrestricted = await tools.get('acp_delegate').execute({ agent: 'reviewer', prompt: 'unrestricted' }, { agent: parent, signal });
+    assert.equal(unrestricted.subagentId, calls[1].childId);
+    assert.equal(approvalRequests.length, 2);
     await assert.rejects(manager.delegate({ agent: 'missing', prompt: 'x' }, parent, signal), /not enabled/);
     await assert.rejects(manager.delegate({ agent: 'reviewer', prompt: '' }, parent, signal), /non-empty/);
     await assert.rejects(manager.delegate({ agent: 'reviewer', model: 'invented', prompt: 'review' }, parent, signal), /Available model ids: review-model/);
-    assert.equal(calls.length, 1, 'invalid model must not start a child');
+    assert.equal(calls.length, 2, 'invalid model must not start a child');
   } finally {
     await manager.closeAllConnections();
     // Only this test-created, absolute temporary directory is removed.
@@ -649,6 +723,114 @@ test('adapter listModels and resolveModel normalize reasoning efforts into host-
     assert.equal(emp.reasoning, undefined);
     const resolved = await manager.adapter.resolveModel('acp:effort-agent', 'adjustable');
     assert.deepEqual(resolved.reasoning, adj.reasoning);
+  } finally {
+    await manager.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('host 0.2.2 subagent registration succeeds without defineTool, registerContinuationPolicy, or drainChildren and passes top-level cwd', async (t) => {
+  mockPreparedConnection(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-dsh-022-'));
+  const storeFile = path.join(dir, 'acp-agents.json');
+  saveAgentsConfig([
+    {
+      id: 'codex-2',
+      baseAgentId: 'codex',
+      name: 'Codex #2',
+      command: 'node',
+      enabled: true,
+      allowAsSubagent: true,
+      models: [{ id: 'gpt-6.1-sol' }],
+    },
+  ], storeFile);
+
+  const providers = new Map();
+  const tools = new Map();
+  const activations = [];
+  const interrupted = [];
+  let drainedDescendants = 0;
+
+  // Simulate DSH 0.2.2-rc.5 subagents service: no registerContinuationPolicy, no drainChildren.
+  const subagents = {
+    registerProvider(provider) {
+      providers.set(provider.name, provider);
+      return () => providers.delete(provider.name);
+    },
+    getProvider(name) {
+      return providers.get(name);
+    },
+    resolveMaxDepth() {
+      return 3;
+    },
+    async startActivation(spec) {
+      activations.push(spec);
+      return { childId: spec.childId, result: new Promise(() => {}) };
+    },
+    interrupt(childId, authority) {
+      interrupted.push({ childId, authority });
+    },
+    async drainDescendants() {
+      drainedDescendants += 1;
+    },
+  };
+
+  const ctx = {
+    agents: new Map(),
+    subagents,
+    approval: { request: async () => 'allowed-once' },
+    effect: (fn) => fn(),
+    on: () => () => {},
+    tools: {
+      register(definition) {
+        tools.set(definition.name, definition);
+        return () => tools.delete(definition.name);
+      },
+    },
+    logger: { warn() {} },
+  };
+  ctx.get = (name) => ctx[name];
+
+  const manager = createAcpAgentsManager(ctx, { storeFile });
+  try {
+    // Omit options.defineTool so Electron app.asar fallback (raw tool spec) runs,
+    // and install tasks against a 0.2.2-rc.5 subagents object without registerContinuationPolicy.
+    manager.tasks.install(ctx);
+    registerDelegation(ctx, manager);
+
+    assert.ok(subagents.getProvider(DELEGATION_PROVIDER), 'configured-acp subagent provider must be registered');
+    assert.deepEqual([...tools.keys()].sort(), ['acp_agents', 'acp_cancel', 'acp_delegate', 'acp_result']);
+    for (const def of tools.values()) {
+      assert.equal(def.parameters?.type, 'object');
+      assert.equal(typeof def.output?.render, 'function');
+    }
+
+    const parent = {
+      id: 'parent-022',
+      status: 'idle',
+      inbox: { nextTurn: [], nextStep: [], remove() {} },
+      followup() {},
+      steer() {},
+      session: { header: { cwd: dir }, snapshotEvents: () => [], append() {} },
+    };
+    ctx.agents.set(parent.id, parent);
+    const signal = new AbortController().signal;
+
+    const launched = await tools.get('acp_delegate').execute(
+      { agent: 'codex-2', prompt: 'say hi' },
+      { agent: parent, signal },
+    );
+    assert.equal(activations.length, 1);
+    const expectedCwd = fs.realpathSync.native(dir);
+    assert.equal(activations[0].cwd, expectedCwd, 'startActivation must receive top-level cwd for DSH 0.2.2');
+    assert.equal(activations[0].environment.cwd, expectedCwd);
+
+    // Simulate reload where `active` map no longer holds the activation: cancel must use interrupt(), never drainDescendants().
+    const reopened = (await import('../lib/tasks.js')).createTaskStore(ctx, storeFile);
+    await reopened.cancel(parent, launched.taskId);
+    assert.equal(interrupted.length, 1);
+    assert.equal(interrupted[0].childId, launched.subagentId);
+    assert.equal(drainedDescendants, 0);
   } finally {
     await manager.dispose();
     fs.rmSync(dir, { recursive: true, force: true });

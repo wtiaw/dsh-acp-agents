@@ -11,6 +11,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -57,6 +59,7 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
       authenticateEagerly: true,
       resumeMethod: "resume",
       cancelBehavior: "wait-for-prompt",
+      acceptsUnadvertisedHttpMcp: true,
       clientCapabilities: {
         fs: {
           readTextFile: input.clientFileSystem === true,
@@ -80,6 +83,41 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
   return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(Effect.provide(context));
 });
 
+const decodeAntigravityMcpConfig = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      mcpServers: Schema.Record(
+        Schema.String,
+        Schema.Struct({ disabled: Schema.optional(Schema.Boolean) }),
+      ),
+    }),
+  ),
+);
+
+/** Wait briefly for Antigravity to materialize configured MCP servers after spawn. */
+export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravityProfileMcpServers")(
+  function* (profileDirectory: string, spawnedAt: number) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const config = yield* fs
+      .readFileString(path.join(profileDirectory, "config", "mcp_config.json"))
+      .pipe(Effect.flatMap(decodeAntigravityMcpConfig), Effect.option);
+    if (config._tag === "None") return;
+    const names = Object.entries(config.value.mcpServers)
+      .filter(([, server]) => server.disabled !== true)
+      .map(([name]) => name);
+    const loaded = (name: string) =>
+      fs.stat(path.join(profileDirectory, "antigravity-acp", "mcp", name)).pipe(
+        Effect.map((info) => info.mtime.getTime() >= spawnedAt),
+        Effect.orElseSucceed(() => false),
+      );
+    yield* Effect.forEach(names, loaded).pipe(
+      Effect.repeat({ schedule: Schedule.spaced("100 millis"), while: (ready) => !ready.every(Boolean) }),
+      Effect.timeoutOption("5 seconds"),
+    );
+  },
+);
+
 export function antigravityPermissionMode(runtimeMode: RuntimeMode): string {
   switch (runtimeMode) {
     case "full-access":
@@ -90,6 +128,27 @@ export function antigravityPermissionMode(runtimeMode: RuntimeMode): string {
     case "approval-required":
       return "default";
   }
+}
+
+export function antigravitySessionMode(
+  modeId: string | undefined,
+  modeState?: {
+    readonly availableModes?: ReadonlyArray<{ readonly id: string }>;
+  },
+): string | undefined {
+  if (!modeId) return undefined;
+  const available = modeState?.availableModes?.map((mode) => mode.id).filter(Boolean) ?? [];
+  if (available.length === 0 || available.includes(modeId)) return modeId;
+  if (modeId === "yolo") {
+    if (available.includes("auto")) return "auto";
+    if (available.includes("accept-edits")) return "accept-edits";
+    return available.includes("default") ? "default" : undefined;
+  }
+  if (modeId === "auto_edit") {
+    if (available.includes("accept-edits")) return "accept-edits";
+    return available.includes("default") ? "default" : undefined;
+  }
+  return available.includes("default") ? "default" : undefined;
 }
 
 function antigravityModelOptions(
