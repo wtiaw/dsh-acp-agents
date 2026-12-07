@@ -27,12 +27,37 @@ import {
   handlePickerKeyDown,
 } from './picker-data.js';
 import { buildModelSelection, renderPickerPopoverMenu } from './picker-aside.js';
+import { ProviderLogo } from './provider-icons.js';
+
+const BUILTIN_FAVORITES_STORAGE_KEY = 'dsh-acp-builtin-favorites';
+
+function loadBuiltinFavorites() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(BUILTIN_FAVORITES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveBuiltinFavorites(next) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(BUILTIN_FAVORITES_STORAGE_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function usePickerEffects({ refs, state, actions, host }) {
   const { rootRef, menuRef, triggerRef, groupsRef, itemRefs, prevSessionIdRef, toastSeq } = refs;
   const { open, mounted, preview, effectiveActiveTab, detailPane, query } = state;
   const { previewCategory, previewModel, previewKey, editableOptions, activeModelIndex } = preview;
-  const { setToast, setFailedAction, setOpen, setOptionState, setMenuPos } = actions;
+  const { setToast, setFailedAction, setOpen, setStagedModel, setOptionState, setMenuPos } = actions;
   const { available, directory, sessionId, rpc, loadRef, refreshAcpCatalog } = host;
   const editableOptionsCount = editableOptions.length;
 
@@ -40,10 +65,11 @@ function usePickerEffects({ refs, state, actions, host }) {
     if (prevSessionIdRef.current !== sessionId) {
       prevSessionIdRef.current = sessionId;
       setOpen(false);
+      setStagedModel(null);
       setFailedAction(null);
       setToast(null);
     }
-  }, [sessionId]);
+  }, [sessionId, setStagedModel]);
 
   useEffect(() => {
     if (available) {
@@ -77,11 +103,12 @@ function usePickerEffects({ refs, state, actions, host }) {
       if (event.target instanceof Element && event.target.closest('[data-dsh-toast]') !== null) return;
       if (rootRef.current?.contains(event.target) === true) return;
       if (menuRef.current?.contains(event.target) === true) return;
+      setStagedModel(null);
       setOpen(false);
     };
     document.addEventListener('mousedown', closeOutside);
     return () => document.removeEventListener('mousedown', closeOutside);
-  }, [open]);
+  }, [open, setStagedModel]);
 
   useLayoutEffect(() => {
     if (menuRef.current && 'inert' in menuRef.current) {
@@ -170,6 +197,7 @@ function renderPickerTriggerButton({
   setSelectionFocus,
   locked,
   labels,
+  currentCategory,
   state,
   effortLabel,
   reasoning,
@@ -193,6 +221,18 @@ function renderPickerTriggerButton({
       disabled: locked,
       onClick: onToggle,
     },
+    state?.current || currentCategory
+      ? h(ProviderLogo, {
+          providerId: currentCategory?.id,
+          id: currentCategory?.acpAgentId,
+          baseAgentId: currentCategory?.baseAgentId,
+          registryAgentId: currentCategory?.registryAgentId,
+          iconUrl: currentCategory?.icon,
+          label: labels.agentDisplayName,
+          instanceIndex: currentCategory?.instanceIndex,
+          size: 15,
+        })
+      : null,
     labels.isExternalAgent ? h('span', { className: 'dsh-acp-ms-trigger-agent' }, labels.agentDisplayName) : null,
     !state?.current
       ? h(
@@ -229,7 +269,15 @@ function buildToastActions(toast, failedAction, reload, retryFailed) {
   return undefined;
 }
 
-function derivePickerPreview({ state, allChoices, filteredCategories, highlightedIndex, sessionId, optionState }) {
+function derivePickerPreview({
+  state,
+  allChoices,
+  filteredCategories,
+  highlightedIndex,
+  stagedModel,
+  sessionId,
+  optionState,
+}) {
   const visibleModels = filteredCategories.flatMap((cat) =>
     (cat.models || []).map((model) => {
       const selected = state?.current?.provider === cat.id && state?.current?.model === model.id;
@@ -242,8 +290,11 @@ function derivePickerPreview({ state, allChoices, filteredCategories, highlighte
   const currentVisibleIndex = visibleModels.findIndex(
     (m) => m.provider === state?.current?.provider && m.model === state?.current?.model,
   );
+  const stagedVisibleIndex = stagedModel
+    ? visibleModels.findIndex((m) => m.provider === stagedModel.provider && m.model === stagedModel.model)
+    : -1;
   const activeModelIndex = Math.min(
-    highlightedIndex ?? Math.max(0, currentVisibleIndex),
+    stagedVisibleIndex >= 0 ? stagedVisibleIndex : (highlightedIndex ?? Math.max(0, currentVisibleIndex)),
     Math.max(0, visibleModels.length - 1),
   );
   const candidate = visibleModels[activeModelIndex];
@@ -260,6 +311,7 @@ function derivePickerPreview({ state, allChoices, filteredCategories, highlighte
   const optionSelections = optionsReady ? optionState.selections : [];
   return {
     visibleModels,
+    stagedModel: stagedVisibleIndex >= 0 ? stagedModel : null,
     activeModelIndex,
     previewChoice,
     previewCategory,
@@ -282,12 +334,14 @@ function createPickerActions({ refs, state, actions, host }) {
     currentProviderId,
     filterTabs,
     detailPane,
+    stagedModel,
   } = state;
   const { previewChoice, previewCategory, previewModel, previewIsCurrent, previewKey, optionsReady } = preview;
   const {
     setDetailPane,
     setOpen,
     setQuery,
+    setStagedModel,
     setHighlightedIndex,
     setSelectionFocus,
     setActiveTab,
@@ -307,6 +361,7 @@ function createPickerActions({ refs, state, actions, host }) {
   const close = (restoreFocus = false) => {
     setOpen(false);
     setDetailPane(null);
+    setStagedModel(null);
     if (restoreFocus) {
       const focusTrigger = () => triggerRef.current?.focus();
       if (typeof queueMicrotask === 'function') queueMicrotask(focusTrigger);
@@ -321,6 +376,7 @@ function createPickerActions({ refs, state, actions, host }) {
     setSelectionFocus(false);
     triggerRef.current?.focus();
     setQuery('');
+    setStagedModel(null);
     setHighlightedIndex(null);
     setDetailPane(null);
     setActiveTab(filterTabs.some((tab) => tab.id === currentProviderId) ? currentProviderId : filterTabs[0]?.id ?? 'builtin');
@@ -355,11 +411,24 @@ function createPickerActions({ refs, state, actions, host }) {
       },
     );
   };
-  const chooseModel = async (selection, category) => {
+  const chooseModel = async (selection, category, opts = {}) => {
     const nextSel = category?.isExternal ? { provider: selection.provider, model: selection.model } : selection;
     const sameModel = directoryState?.current?.provider === nextSel.provider && directoryState?.current?.model === nextSel.model;
     const sameEffort =
       nextSel.reasoningEffort === undefined || directoryState?.current?.reasoningEffort === nextSel.reasoningEffort;
+    const isStagedMatch = Boolean(
+      stagedModel && stagedModel.provider === nextSel.provider && stagedModel.model === nextSel.model,
+    );
+    // First click on a non-current model that exposes reasoning levels *stages* it:
+    // lock hover so moving horizontally toward the right effort pane keeps it selected.
+    // A second click on the same staged row (or picking an effort / pressing Enter)
+    // submits and closes immediately.
+    if (opts.hasEfforts === true && !(sameModel && sameEffort) && typeof opts.idx === 'number' && !isStagedMatch) {
+      setStagedModel({ provider: nextSel.provider, model: nextSel.model });
+      setHighlightedIndex(opts.idx);
+      return;
+    }
+    setStagedModel(null);
     if (sameModel && sameEffort) {
       closeAfterSelection();
       return;
@@ -377,6 +446,7 @@ function createPickerActions({ refs, state, actions, host }) {
     const currentEffective = directoryState?.current?.reasoningEffort ?? modelDefault;
     const sameModel = directoryState?.current?.provider === category.id && directoryState?.current?.model === model.id;
     const sameEffort = currentEffective === effort;
+    setStagedModel(null);
     if (sameModel && sameEffort) {
       closeAfterSelection();
       return;
@@ -467,6 +537,7 @@ export function AgentModelSelect(props) {
   const [acpCatalog, setAcpCatalog] = useState([]);
   const [query, setQuery] = useState('');
   const [highlightedIndex, setHighlightedIndex] = useState(null);
+  const [stagedModel, setStagedModel] = useState(null);
   const [selectionFocus, setSelectionFocus] = useState(false);
   const lastActionRef = useRef('load');
   const mountedRef = useRef(true);
@@ -486,6 +557,7 @@ export function AgentModelSelect(props) {
   const itemRefs = useRef([]);
   const [menuPos, setMenuPos] = useState(null);
   const [detailPane, setDetailPane] = useState(null);
+  const [builtinFavorites, setBuiltinFavorites] = useState(loadBuiltinFavorites);
   const id = useId();
   const loadRef = useRef(load);
   loadRef.current = load;
@@ -524,20 +596,31 @@ export function AgentModelSelect(props) {
 
   const accountProviderName = t('provider.account');
   const { categories, filterTabs, allChoices } = useMemo(
-    () => buildPickerCatalog({ groups: state?.groups, acpCatalog, accountProviderName, t }),
-    [state?.groups, acpCatalog, accountProviderName, t],
+    () => buildPickerCatalog({ groups: state?.groups, acpCatalog, accountProviderName, builtinFavorites, t }),
+    [state?.groups, acpCatalog, accountProviderName, builtinFavorites, t],
   );
   const currentProviderId = state?.current?.provider || '';
   const currentCategory = resolveCurrentCategory(categories, currentProviderId, t);
   const currentChoice = useMemo(() => findCurrentChoice(state, allChoices), [allChoices, state?.current]);
-  const effectiveActiveTab = filterTabs.some((tab) => tab.id === activeTab) ? activeTab : filterTabs[0]?.id ?? 'builtin';
+  const effectiveActiveTab =
+    activeTab === 'favorites' || filterTabs.some((tab) => tab.id === activeTab)
+      ? activeTab
+      : filterTabs[0]?.id ?? 'builtin';
   const filteredCategories = useMemo(
     () => filterPickerCategories(categories, effectiveActiveTab, query, rankByName),
     [categories, effectiveActiveTab, query],
   );
   const preview = useMemo(
-    () => derivePickerPreview({ state, allChoices, filteredCategories, highlightedIndex, sessionId, optionState }),
-    [state, allChoices, filteredCategories, highlightedIndex, sessionId, optionState],
+    () => derivePickerPreview({
+      state,
+      allChoices,
+      filteredCategories,
+      highlightedIndex,
+      stagedModel,
+      sessionId,
+      optionState,
+    }),
+    [state, allChoices, filteredCategories, highlightedIndex, stagedModel, sessionId, optionState],
   );
 
   const { reasoning, effortLabel } = deriveReasoningState({
@@ -549,7 +632,7 @@ export function AgentModelSelect(props) {
     menuRef, groupsRef, itemRefs, prevSessionIdRef, loadRef,
   };
   const pickerSetters = {
-    setDetailPane, setOpen, setQuery, setHighlightedIndex, setSelectionFocus,
+    setDetailPane, setOpen, setQuery, setStagedModel, setHighlightedIndex, setSelectionFocus,
     setActiveTab, setToast, setFailedAction, setOptionState, setSavingOption, setMenuPos,
   };
 
@@ -573,6 +656,7 @@ export function AgentModelSelect(props) {
       currentProviderId,
       filterTabs,
       detailPane,
+      stagedModel,
     },
     actions: pickerSetters,
     host: { rpc, load, select, sessionId, refreshAcpCatalog, t },
@@ -580,8 +664,48 @@ export function AgentModelSelect(props) {
   const waiting = state?.current === null && state?.status === 'loading';
   const labels = buildTriggerLabels({ state, currentChoice, currentCategory, effortLabel, waiting, t });
   const pushToast = (text) => { setFailedAction(null); toastSeq.current += 1; setToast({ seq: toastSeq.current, text }); };
+  const toggleFavorite = (cat, model) => {
+    if (!cat || !model) return;
+    if (!cat.isExternal || !cat.acpAgentId) {
+      const favKey = `${cat.id}::${model.id}`;
+      const list = Array.isArray(builtinFavorites) ? builtinFavorites : [];
+      const exists = list.includes(favKey) || list.includes(model.id);
+      const next = exists
+        ? list.filter((item) => item !== favKey && item !== model.id)
+        : [...list, favKey];
+      setBuiltinFavorites(next);
+      saveBuiltinFavorites(next);
+      if (effectiveActiveTab === 'favorites' && exists && stagedModel?.provider === cat.id && stagedModel?.model === model.id) {
+        setStagedModel(null);
+      }
+      return;
+    }
+    const target = (acpCatalog || []).find((a) => a.id === cat.acpAgentId);
+    if (!target) return;
+    const prevFavs = Array.isArray(target.favoriteModels) ? target.favoriteModels : [];
+    const wasFav = prevFavs.includes(model.id);
+    if (effectiveActiveTab === 'favorites' && wasFav && stagedModel?.provider === cat.id && stagedModel?.model === model.id) {
+      setStagedModel(null);
+    }
+    const nextFavs = prevFavs.includes(model.id)
+      ? prevFavs.filter((item) => item !== model.id)
+      : [...prevFavs, model.id];
+    setAcpCatalog((cur) =>
+      (cur || []).map((a) => (a.id === target.id ? { ...a, favoriteModels: nextFavs } : a)),
+    );
+    if (typeof rpc === 'function') {
+      void rpc('agent/save', { agent: { id: target.id, favoriteModels: nextFavs } })
+        .then((res) => {
+          if (mountedRef.current && Array.isArray(res?.agents)) setAcpCatalog(res.agents);
+        })
+        .catch(() => {
+          if (mountedRef.current) setAcpCatalog((cur) => (cur || []).map((a) => (a.id === target.id ? { ...a, favoriteModels: prevFavs } : a)));
+        });
+    }
+  };
   const exitDetail = () => {
     setDetailPane(null);
+    setStagedModel(null);
     const focusSearch = () => searchRef.current?.focus();
     if (typeof queueMicrotask === 'function') queueMicrotask(focusSearch);
     else setTimeout(focusSearch, 0);
@@ -595,7 +719,7 @@ export function AgentModelSelect(props) {
       onBlur: actions.onRootBlur,
       onKeyDown: (event) => handlePickerKeyDown(event, {
         open, close: actions.close, busy, visibleModels: preview.visibleModels, activeModelIndex: preview.activeModelIndex,
-        setHighlightedIndex, filterTabs, effectiveActiveTab, setActiveTab, chooseModel: actions.chooseModel,
+        setStagedModel, setHighlightedIndex, filterTabs, effectiveActiveTab, setActiveTab, chooseModel: actions.chooseModel,
         searchEl: searchRef.current, menuEl: menuRef.current, detailPane, exitDetail,
       }),
       onMouseDown: (event) => {
@@ -603,18 +727,19 @@ export function AgentModelSelect(props) {
       },
     },
     renderPickerTriggerButton({
-      triggerRef, id, open, busy, waiting, selectionFocus, setSelectionFocus, locked, labels, state, effortLabel, reasoning,
+      triggerRef, id, open, busy, waiting, selectionFocus, setSelectionFocus, locked, labels, currentCategory, state, effortLabel, reasoning,
       onToggle: () => { if (open) actions.close(true); else actions.show(); }, t,
     }),
     mounted
       ? createPortal(
           renderPickerPopoverMenu({
             menuRef, id, menuPos, state, busy, motionState, open, filterTabs, effectiveActiveTab, setActiveTab,
-            setHighlightedIndex, searchRef, query, setQuery, groupsRef, filteredCategories, allChoices,
+            stagedModel, setStagedModel, setHighlightedIndex, searchRef, query, setQuery, groupsRef,
+            filteredCategories, allChoices,
             itemRefs, locked, close: actions.close, triggerRef, renderHostOptions, renderHostPane, detailPane,
-            setDetailPane, exitDetail, computeEffortChoices,
+            setDetailPane, exitDetail, computeEffortChoices, sessionId,
             ...preview, chooseModel: actions.chooseModel, chooseModelWithEffort: actions.chooseModelWithEffort,
-            chooseOption: actions.chooseOption,
+            chooseOption: actions.chooseOption, onToggleFavorite: toggleFavorite,
             savingOption, t, reportHostOptionFailure: pushToast,
             onManageAgents: () => { actions.close(false); if (openAgentSettings?.() === false) pushToast(t('error.settingsNav')); },
           }),

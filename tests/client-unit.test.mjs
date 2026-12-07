@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import {
   sanitizeAgentId,
   deriveUniqueAgentId,
+  resolveProviderIconKey,
   safeHttpsIconUrl,
   copyTextToClipboard,
   parseModelDisplay,
@@ -275,11 +276,16 @@ test('handlePickerKeyDown lets ArrowLeft/Home/End edit non-empty search text and
   assert.equal(shiftTab.prevented, true);
   assert.equal(tabFocused, 2);
 
-  // ArrowDown on tab returns focus to search box
+  // ArrowRight on vertical sidebar tab returns focus to search box, and ArrowDown cycles tabs
+  const rightFromTab = makeEvent('ArrowRight', { target: tabBtn });
+  handlePickerKeyDown(rightFromTab, deps);
+  assert.equal(rightFromTab.prevented, true);
+  assert.equal(searchFocused, 1);
+
   const downFromTab = makeEvent('ArrowDown', { target: tabBtn });
   handlePickerKeyDown(downFromTab, deps);
   assert.equal(downFromTab.prevented, true);
-  assert.equal(searchFocused, 1);
+  assert.equal(tabFocused, 3);
 
   // Escape leaves detailPane before closing picker
   const escDetail = makeEvent('Escape');
@@ -470,6 +476,7 @@ test('AgentModelSelect retry preserves reasoningEffort on same-model effort fail
     [], // acpCatalog
     '', // query
     null, // highlightedIndex
+    null, // stagedModel
     false, // selectionFocus
     { seq: 1, text: 'failed', catalog: false }, // toast
     { selection: { provider: 'acp:codex', model: 'gpt-5', reasoningEffort: 'high' }, category: { id: 'acp:codex', isExternal: true, enabled: true } }, // failedAction
@@ -545,7 +552,7 @@ test('AgentsSettingsSection gates allowAsSubagent toggle on enabled and persists
   assert.deepEqual(JSON.parse(JSON.stringify(rpcCalls)), [['agent/save', { agent: { id: 'codex', allowAsSubagent: true } }]]);
 });
 
-test('AgentModelSelect closes immediately when choosing a model, re-selecting current model, picking inline effort, or pressing Enter/Ctrl+1', async () => {
+test('AgentModelSelect stages a model with reasoning efforts (keeps menu open to pick a level), submits on effort pick, and closes immediately for re-select/keyboard', async () => {
   const dir = {
     subscribe: () => () => {},
     getSnapshot: () => ({
@@ -574,21 +581,22 @@ test('AgentModelSelect closes immediately when choosing a model, re-selecting cu
     }),
   };
 
-  function makeOpenHarness() {
+  function makeOpenHarness(highlightedIndex = null) {
     const submitted = [];
     const states = [
       true, // 0: open
       'builtin', // 1: activeTab
       [], // 2: acpCatalog
       '', // 3: query
-      null, // 4: highlightedIndex
-      false, // 5: selectionFocus
-      null, // 6: toast
-      null, // 7: failedAction
-      null, // 8: optionState
-      null, // 9: savingOption
-      null, // 10: menuPos
-      null, // 11: detailPane
+      highlightedIndex, // 4: highlightedIndex
+      null, // 5: stagedModel
+      false, // 6: selectionFocus
+      null, // 7: toast
+      null, // 8: failedAction
+      null, // 9: optionState
+      null, // 10: savingOption
+      null, // 11: menuPos
+      null, // 12: detailPane
     ];
     const mounted = mountClientBundle({ states });
     const selector = mounted.registered.get('conversation.input.model').component;
@@ -605,18 +613,38 @@ test('AgentModelSelect closes immediately when choosing a model, re-selecting cu
     });
     mounted.resetCursor();
     const tree = wrapped.type(wrapped.props);
-    return { tree, states, submitted };
+    const rerender = () => {
+      mounted.resetCursor();
+      return wrapped.type(wrapped.props);
+    };
+    return { tree, states, submitted, rerender };
   }
 
-  // 1. Clicking another model submits & closes immediately
+  // 1. Mouse-clicking another model that has reasoning efforts STAGES it:
+  //    the menu stays open and highlights that model so its efforts appear in
+  //    the right panel, without submitting yet.
   {
     const { tree, states, submitted } = makeOpenHarness();
     const devinBtn = collectNodes(tree).find((n) => n.props?.role === 'menuitemradio' && n.props?.title === 'devin/swe-2-1');
     assert.ok(devinBtn);
     await devinBtn.props.onClick();
+    assert.equal(submitted.length, 0, 'clicking a model with efforts must not submit immediately');
+    assert.equal(states[0], true, 'clicking a model with efforts must keep the menu open');
+    assert.equal(states[4], 1, 'staging must highlight the clicked model');
+  }
+
+  // 1b. After staging, picking a reasoning level submits model+effort and closes.
+  {
+    const { tree, states, submitted, rerender } = makeOpenHarness();
+    const devinBtn = collectNodes(tree).find((n) => n.props?.role === 'menuitemradio' && n.props?.title === 'devin/swe-2-1');
+    await devinBtn.props.onClick();
+    const tree2 = rerender();
+    const maxBtn = collectNodes(tree2).find((n) => n.props?.className === 'dsh-acp-ms-effort-btn' && n.props?.['aria-label'] === 'swe-2-1 Max');
+    assert.ok(maxBtn, 'right-side effort button must render for the staged model');
+    await maxBtn.props.onClick({ stopPropagation() {} });
     assert.equal(submitted.length, 1);
-    assert.deepEqual({ ...submitted[0] }, { provider: 'builtin', model: 'devin/swe-2-1' });
-    assert.equal(states[0], false, 'selecting another model must auto-close');
+    assert.deepEqual({ ...submitted[0] }, { provider: 'builtin', model: 'devin/swe-2-1', reasoningEffort: 'max' });
+    assert.equal(states[0], false, 'picking a reasoning level must auto-close');
   }
 
   // 2. Clicking current model still auto-closes without re-submitting
@@ -628,15 +656,76 @@ test('AgentModelSelect closes immediately when choosing a model, re-selecting cu
     assert.equal(states[0], false, 'clicking already-selected model must auto-close');
   }
 
-  // 3. Clicking an inline effort pill on another model sets both model + effort & closes
+  // 3. Clicking a side effort option on a highlighted model sets both model + effort & closes
   {
-    const { tree, states, submitted } = makeOpenHarness();
-    const maxPill = collectNodes(tree).find((n) => n.props?.className === 'dsh-acp-ms-ef-pill' && n.props?.['aria-label'] === 'swe-2-1 Max');
-    assert.ok(maxPill, 'inline effort pill must be rendered for model with reasoning');
-    await maxPill.props.onClick({ stopPropagation() {} });
+    const { tree, states, submitted } = makeOpenHarness(1);
+    const maxBtn = collectNodes(tree).find((n) => n.props?.className === 'dsh-acp-ms-effort-btn' && n.props?.['aria-label'] === 'swe-2-1 Max');
+    assert.ok(maxBtn, 'right-side effort button must be rendered for highlighted model with reasoning');
+    await maxBtn.props.onClick({ stopPropagation() {} });
     assert.equal(submitted.length, 1);
     assert.deepEqual({ ...submitted[0] }, { provider: 'builtin', model: 'devin/swe-2-1', reasoningEffort: 'max' });
-    assert.equal(states[0], false, 'clicking inline effort pill must auto-close');
+    assert.equal(states[0], false, 'clicking side effort button must auto-close');
+  }
+
+  // 1c. Second click on the already-staged model submits and closes immediately
+  {
+    const { tree, states, submitted, rerender } = makeOpenHarness();
+    const devinBtn = collectNodes(tree).find((n) => n.props?.role === 'menuitemradio' && n.props?.title === 'devin/swe-2-1');
+    await devinBtn.props.onClick();
+    assert.deepEqual(JSON.parse(JSON.stringify(states[5])), { provider: 'builtin', model: 'devin/swe-2-1' });
+    const tree2 = rerender();
+    const devinBtn2 = collectNodes(tree2).find((n) => n.props?.role === 'menuitemradio' && n.props?.title === 'devin/swe-2-1');
+    await devinBtn2.props.onClick();
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].model, 'devin/swe-2-1');
+    assert.equal(states[5], null);
+    assert.equal(states[0], false);
+  }
+
+  // 1d. ArrowDown/ArrowUp/Home/End after staging clears stagedModel and moves highlight
+  {
+    const { tree, states, rerender } = makeOpenHarness();
+    const devinBtn = collectNodes(tree).find((n) => n.props?.role === 'menuitemradio' && n.props?.title === 'devin/swe-2-1');
+    await devinBtn.props.onClick();
+    assert.deepEqual(JSON.parse(JSON.stringify(states[5])), { provider: 'builtin', model: 'devin/swe-2-1' });
+    const tree2 = rerender();
+    let prevented = false;
+    tree2.props.onKeyDown({
+      key: 'ArrowDown',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      nativeEvent: { isComposing: false },
+      target: { closest: () => null },
+      preventDefault: () => { prevented = true; },
+    });
+    assert.equal(prevented, true);
+    assert.equal(states[5], null, 'ArrowDown must clear stagedModel');
+    assert.equal(states[4], 0, 'ArrowDown from staged index 1 wraps to index 0');
+    const tree3 = rerender();
+    const rows = collectNodes(tree3).filter((n) => n.props?.className === 'dsh-acp-ms-option');
+    assert.equal(rows[0].props['data-active'], 'true');
+    assert.equal(rows[1].props['data-staged'], undefined);
+  }
+
+  // 1e. Toggling favorite on a staged model re-sorts rows without shifting the staged selection
+  {
+    const { tree, states, rerender } = makeOpenHarness();
+    const devinBtn = collectNodes(tree).find((n) => n.props?.role === 'menuitemradio' && n.props?.title === 'devin/swe-2-1');
+    await devinBtn.props.onClick();
+    const tree2 = rerender();
+    const rowsBefore = collectNodes(tree2).filter((n) => n.props?.className === 'dsh-acp-ms-option');
+    assert.equal(rowsBefore[1].props['data-staged'], 'true');
+    const devinFavBtn = collectNodes(rowsBefore[1]).find((n) => n.props?.className === 'dsh-acp-ms-fav-btn');
+    devinFavBtn.props.onClick({ stopPropagation() {} });
+    const tree3 = rerender();
+    const rowsAfter = collectNodes(tree3).filter((n) => n.props?.className === 'dsh-acp-ms-option');
+    assert.equal(rowsAfter[0].props['data-staged'], 'true', 'stagedModel must follow devin/swe-2-1 after favorite re-sort to index 0');
+    assert.equal(rowsAfter[0].props['data-active'], 'true');
+    assert.equal(rowsAfter[1].props['data-staged'], undefined);
+    const effortBtn = collectNodes(tree3).find((n) => n.props?.className === 'dsh-acp-ms-effort-btn' && n.props?.['aria-label'] === 'swe-2-1 Max');
+    assert.ok(effortBtn, 'right-side effort panel must still show devin/swe-2-1 after re-sort');
   }
 
   // 4. Keyboard Ctrl+2 / Enter submits & closes
@@ -657,6 +746,57 @@ test('AgentModelSelect closes immediately when choosing a model, re-selecting cu
     assert.equal(submitted.length, 1);
     assert.equal(states[0], false, 'Ctrl+digit shortcut must auto-close');
   }
+});
+
+test('AgentModelSelect ignores a staged model that no longer exists after catalog filtering', () => {
+  const states = [
+    true, // open
+    'builtin', // activeTab
+    [], // acpCatalog
+    '', // query
+    null, // highlightedIndex
+    { provider: 'builtin', model: 'missing-model' }, // stale stagedModel
+    false, // selectionFocus
+    null, // toast
+    null, // failedAction
+    null, // optionState
+    null, // savingOption
+    null, // menuPos
+    null, // detailPane
+  ];
+  const mounted = mountClientBundle({ states });
+  const selector = mounted.registered.get('conversation.input.model').component;
+  const wrapped = selector({
+    sessionId: 's1',
+    available: true,
+    directory: {
+      subscribe: () => () => {},
+      getSnapshot: () => ({
+        status: 'ready',
+        current: { provider: 'builtin', model: 'first' },
+        groups: [{
+          id: 'builtin',
+          name: 'Builtin',
+          models: [{ id: 'first', name: 'First' }, { id: 'second', name: 'Second' }],
+        }],
+        failures: [],
+        pending: null,
+      }),
+    },
+    load: async () => {},
+    select: async () => ({ ok: true }),
+    rpc: async () => ({ agents: [] }),
+    openAgentSettings: () => true,
+    t: (key) => key,
+    renderHostOptions: () => [],
+  });
+  mounted.resetCursor();
+  const tree = expandTree(wrapped.type(wrapped.props));
+  const secondRow = collectNodes(tree).find(
+    (node) => node.props?.className === 'dsh-acp-ms-option' && JSON.stringify(node).includes('Second'),
+  );
+  assert.ok(secondRow, 'second model row must render');
+  assert.equal(typeof secondRow.props.onMouseMove, 'function', 'stale pin must not freeze hover preview');
 });
 
 test('shouldShowModelSubId suppresses slugified duplicate IDs in picker rows while keeping distinct aliases/ids', () => {
@@ -686,6 +826,7 @@ test('shouldShowModelSubId suppresses slugified duplicate IDs in picker rows whi
       },
     ],
     '',
+    null,
     null,
     false,
     null,
@@ -754,7 +895,7 @@ test('acpModelReasoning does not fabricate defaultEffort before or after directo
     mounted.resetCursor();
     const tree = wrapped.type(wrapped.props);
     return collectNodes(tree)
-      .filter((n) => n.props?.className === 'dsh-acp-ms-ef-pill')
+      .filter((n) => n.props?.className === 'dsh-acp-ms-effort-btn')
       .map((n) => n.props['aria-label']);
   };
   const pillsBefore = renderPills([]);
@@ -855,6 +996,38 @@ test('settings-config-cards renders password inputs for PASSWD/CREDENTIALS/crede
     MONKEY: 'text',
     HTTPS_PROXY: 'password',
     PUBLIC_PROXY: 'text',
+  });
+});
+
+test('AgentsSettingsSection reports an update failure that occurs during the checking phase', () => {
+  const agent = {
+    id: 'claude-code',
+    name: 'Claude Code',
+    enabled: true,
+    models: [],
+    account: {},
+    cliUpdate: { phase: 'checking' },
+  };
+  const catalog = { agents: [agent] };
+  const states = makeSettingsStates(catalog);
+  const effects = [];
+  const mounted = mountClientBundle({ states, effects });
+  const SettingsSection = mounted.registered.get('settings.section').component;
+  mounted.resetCursor();
+  SettingsSection({
+    rpc: async () => catalog,
+    t: (key, vars) => vars?.message === undefined ? key : `${key}:${vars.message}`,
+  });
+  const updatePhaseEffect = effects.find((effect) => effect.toString().includes('cli.updateFailed'));
+  assert.ok(updatePhaseEffect, 'settings must register the update phase watcher');
+
+  updatePhaseEffect();
+  agent.cliUpdate = { phase: 'failed', error: 'manifest unavailable' };
+  updatePhaseEffect();
+
+  assert.deepEqual(JSON.parse(JSON.stringify(states[4])), {
+    error: true,
+    text: 'cli.updateFailed:manifest unavailable',
   });
 });
 
@@ -1036,6 +1209,9 @@ test('renderModelOptionsStrip excludes dsh-acp-ms-session-options and isOptionCo
         ],
       },
     ],
+    '', // query
+    null, // highlightedIndex
+    null, // stagedModel
   ];
   const mountedPicker = mountClientBundle({ states });
   const selector = mountedPicker.registered.get('conversation.input.model').component;
@@ -1182,8 +1358,231 @@ test('picker preserves non-default reasoningEffort on Enter/Ctrl+1, marks data-h
     assert.equal(states[0], false, `${key} on active model must still close the picker`);
   }
 
-  assert.match(PICKER_CSS, /\.dsh-acp-ms-option\[data-has-efforts="true"\]:hover\s+\.dsh-acp-ms-row-idle-meta/);
-  assert.doesNotMatch(PICKER_CSS, /\.dsh-acp-ms-option:hover\s+\.dsh-acp-ms-row-idle-meta/);
+  assert.match(PICKER_CSS, /\.dsh-acp-ms-menu\[data-has-side-panel="true"\]/);
+  assert.match(PICKER_CSS, /\.dsh-acp-ms-sidebar\b/);
+  assert.match(PICKER_CSS, /\.dsh-acp-ms-effort-pane\b/);
   assert.match(PICKER_CSS, /@media \(max-width: 560px\)[\s\S]*?\bheight:\s*auto;/);
   assert.doesNotMatch(PICKER_CSS, /@media \(max-width: 560px\)[\s\S]*?(?<!-)\bheight:\s*min\(620px/);
+});
+
+test('side-panel picker renders provider logo sidebar, favorites tab/stars, instance badges, and Settings UI supports built-in delete & CLI update progress', async () => {
+  const flushAsync = () => new Promise((resolve) => setImmediate(resolve));
+  const rpcCalls = [];
+  const acpCatalog = [
+    {
+      id: 'codex',
+      baseAgentId: 'codex',
+      name: 'Codex',
+      enabled: true,
+      binaryFound: true,
+      favoriteModels: ['gpt-6.1-sol'],
+      models: [{ id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', efforts: [{ id: 'high', name: 'High' }] }],
+    },
+    {
+      id: 'codex-2',
+      baseAgentId: 'codex',
+      name: 'Codex #2',
+      enabled: true,
+      binaryFound: true,
+      models: [{ id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' }],
+    },
+    {
+      id: 'antigravity',
+      baseAgentId: 'antigravity',
+      registryAgentId: 'antigravity-acp',
+      name: 'Antigravity',
+      enabled: true,
+      binaryFound: true,
+      models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+    },
+  ];
+  const dir = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({
+      status: 'ready',
+      current: { provider: 'acp:codex-2', model: 'gpt-6.1-sol' },
+      groups: [],
+      failures: [],
+      pending: null,
+    }),
+  };
+
+  // Favorites sidebar tab lists starred models across providers and star toggle persists via agent/save
+  const statesFav = [true, 'favorites', acpCatalog, '', 0];
+  const mounted = mountClientBundle({ states: statesFav });
+  const selector = mounted.registered.get('conversation.input.model').component;
+  const wrapped = selector({
+    sessionId: 's1',
+    available: true,
+    directory: dir,
+    load: async () => {},
+    select: async () => ({ ok: true }),
+    rpc: async (m, p) => { rpcCalls.push([m, p]); return { agents: acpCatalog }; },
+    openAgentSettings: () => true,
+    t: (k) => k,
+    renderHostOptions: () => [],
+  });
+  mounted.resetCursor();
+  const tree = expandTree(wrapped.type(wrapped.props));
+  const allNodes = collectNodes(tree);
+  assert.ok(allNodes.some((n) => n.props?.['data-model-picker-sidebar'] === 'true'));
+  assert.ok(allNodes.some((n) => n.props?.['data-tab-id'] === 'favorites'));
+  assert.ok(allNodes.some((n) => n.props?.className === 'dsh-acp-logo-badge' && n.children.includes('2')));
+  assert.ok(allNodes.some((n) => n.props?.['data-provider-icon'] === 'antigravity'));
+  const visibleRows = allNodes.filter((n) => n.props?.className === 'dsh-acp-ms-option');
+  assert.equal(visibleRows.length, 1, 'favorites tab shows only starred models');
+  const starBtn = allNodes.find((n) => n.props?.className === 'dsh-acp-ms-fav-btn');
+  starBtn.props.onClick({ stopPropagation() {} });
+  await flushAsync();
+  assert.deepEqual(JSON.parse(JSON.stringify(rpcCalls[0])), ['agent/save', { agent: { id: 'codex', favoriteModels: [] } }]);
+
+  // Settings UI renders BOTH reset and delete for builtins + CLI update button/progress bar
+  const settingsCalls = [];
+  const catalog = {
+    agents: [
+      {
+        id: 'claude-code',
+        baseAgentId: 'claude-code',
+        name: 'Claude Code',
+        builtin: true,
+        enabled: true,
+        binaryFound: true,
+        models: [],
+        account: { authenticated: false },
+        cliUpdate: {
+          supported: true,
+          phase: 'downloading',
+          progress: 64,
+          currentVersion: '1.3.0',
+          latestVersion: '1.5.22',
+          updateAvailable: true,
+        },
+      },
+    ],
+  };
+  const mountedSettings = mountClientBundle({ states: makeSettingsStates(catalog, { confirmDelete: 'delete' }) });
+  const SettingsSection = mountedSettings.registered.get('settings.section').component;
+  mountedSettings.resetCursor();
+  const sTree = expandTree(SettingsSection({
+    rpc: async (m, p) => { settingsCalls.push([m, p]); return { agents: [] }; },
+    t: (k, vars) => (vars?.percent !== undefined ? `${k}:${vars.percent}` : k),
+  }));
+  const sNodes = collectNodes(sTree);
+  assert.ok(sNodes.some((n) => n.props?.className === 'dsh-acp-cli-progress'));
+  assert.ok(JSON.stringify(sTree).includes('cli.downloading:64'));
+  assert.ok(sNodes.some((n) => n.type === 'HostButton' && n.children.includes('action.reset')));
+  assert.ok(sNodes.some((n) => n.type === 'HostButton' && n.children.includes('action.delete')));
+  const modal = sNodes.find((n) => n.type === 'Modal');
+  assert.ok(modal);
+  const confirmDelBtn = collectNodes(expandTree(modal.props.footer)).find(
+    (n) => n.type === 'HostButton' && n.children.includes('action.delete'),
+  );
+  assert.ok(confirmDelBtn);
+  confirmDelBtn.props.onClick();
+  await flushAsync();
+  assert.deepEqual(JSON.parse(JSON.stringify(settingsCalls)), [['agent/delete', { id: 'claude-code', mode: 'delete' }]]);
+});
+
+test('provider logos map Cursor, Grok, and DSH whale accurately without colliding instance badges', () => {
+  assert.equal(
+    resolveProviderIconKey({ id: 'cursor', baseAgentId: 'custom', registryAgentId: 'cursor', providerId: 'acp:cursor' }),
+    'cursor',
+  );
+  assert.equal(
+    resolveProviderIconKey({ id: 'grok-build', baseAgentId: 'custom', registryAgentId: 'grok-build' }),
+    'grok-build',
+  );
+  assert.equal(resolveProviderIconKey({ providerId: 'builtin', baseAgentId: 'builtin' }), 'builtin');
+  assert.equal(resolveProviderIconKey({ providerId: 'deepseek-account', baseAgentId: 'builtin' }), 'deepseek');
+  assert.equal(resolveProviderIconKey({ providerId: 'magpie', baseAgentId: 'builtin' }), 'magpie');
+  assert.equal(resolveProviderIconKey({ id: 'my-bot', baseAgentId: 'codex' }), 'codex');
+
+  const acpCatalog = [
+    {
+      id: 'cursor',
+      baseAgentId: 'custom',
+      registryAgentId: 'cursor',
+      name: 'Cursor',
+      enabled: true,
+      binaryFound: true,
+      models: [{ id: 'auto', name: 'Auto' }],
+    },
+    {
+      id: 'grok-build',
+      baseAgentId: 'custom',
+      registryAgentId: 'grok-build',
+      name: 'Grok Build',
+      enabled: true,
+      binaryFound: true,
+      models: [{ id: 'grok-4', name: 'Grok 4' }],
+    },
+  ];
+  const { categories } = buildPickerCatalog({
+    groups: [
+      { id: 'deepseek-account', name: 'DeepSeek Account', models: [{ id: 'deepseek-chat', name: 'DeepSeek' }] },
+      { id: 'magpie', name: 'Magpie', models: [{ id: 'm1', name: 'M1' }] },
+    ],
+    acpCatalog,
+    accountProviderName: 'DeepSeek Account',
+    t: (k) => k,
+  });
+  const extCats = categories.filter((c) => c.isExternal);
+  assert.equal(extCats.length, 2);
+  assert.equal(extCats[0].instanceIndex, null, 'Cursor and Grok must not collide under custom instance badges');
+  assert.equal(extCats[1].instanceIndex, null);
+
+  const states = [true, 'builtin', acpCatalog, '', 0];
+  const mounted = mountClientBundle({ states });
+  const selector = mounted.registered.get('conversation.input.model').component;
+  const wrapped = selector({
+    sessionId: 's1',
+    available: true,
+    directory: {
+      subscribe: () => () => {},
+      getSnapshot: () => ({
+        status: 'ready',
+        current: { provider: 'acp:cursor', model: 'auto' },
+        groups: [
+          { id: 'deepseek-account', name: 'DeepSeek Account', models: [{ id: 'deepseek-chat', name: 'DeepSeek' }] },
+          { id: 'magpie', name: 'Magpie', models: [{ id: 'm1', name: 'M1' }] },
+        ],
+        failures: [],
+        pending: null,
+      }),
+    },
+    load: async () => {},
+    select: async () => ({ ok: true }),
+    rpc: async () => ({ agents: acpCatalog }),
+    openAgentSettings: () => true,
+    t: (k) => k,
+    renderHostOptions: () => [],
+  });
+  mounted.resetCursor();
+  const tree = expandTree(wrapped.type(wrapped.props));
+  const nodes = collectNodes(tree);
+
+  const cursorLogos = nodes.filter((n) => n.props?.['data-provider-icon'] === 'cursor');
+  assert.ok(cursorLogos.length > 0, 'Cursor must render dedicated cursor icon');
+  assert.ok(cursorLogos.every((logo) => collectNodes(logo).some((c) => c.type === 'svg')));
+  assert.equal(cursorLogos.some((logo) => collectNodes(logo).some((c) => c.props?.className === 'dsh-acp-logo-letter')), false);
+
+  const builtinTabLogo = nodes.find((n) => n.props?.['data-tab-id'] === 'builtin' && collectNodes(n).some((c) => c.type === 'svg' && c.props?.viewBox === '0 0 50 50'));
+  assert.ok(builtinTabLogo, 'builtin tab must render official DeepSeek whale 50x50 SVG');
+
+  const deepseekCatLogo = nodes.find((n) => n.props?.['data-provider-icon'] === 'deepseek');
+  assert.ok(deepseekCatLogo && collectNodes(deepseekCatLogo).some((c) => c.type === 'svg' && c.props?.viewBox === '0 0 50 50'));
+
+  const magpieLogo = nodes.find((n) => n.props?.['data-provider-icon'] === 'magpie');
+  assert.ok(magpieLogo && collectNodes(magpieLogo).some((c) => c.props?.className === 'dsh-acp-logo-letter' && c.children.includes('M')));
+
+  const DelegationRow = mounted.registered.get('conversation.chat.node').component;
+  mounted.resetCursor();
+  const delRow = expandTree(DelegationRow({
+    node: { data: { childId: 'c1', runId: 'r1', agentId: 'cursor', agentName: 'Cursor', model: 'auto' } },
+    openChild() {},
+    t: (k) => k,
+  }));
+  const delImg = collectNodes(delRow).find((n) => n.type === 'img');
+  assert.ok(delImg);
+  assert.equal(delImg.props.src, 'https://cdn.agentclientprotocol.com/registry/v1/latest/cursor.svg');
 });

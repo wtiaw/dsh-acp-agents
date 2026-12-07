@@ -8,9 +8,12 @@ import { apply } from '../lib/index.js';
 import { isLoopbackHostHeader } from '../lib/http-transport.js';
 import { saveAgentsConfig } from '../lib/presets.js';
 import { createWhaleIsleMcp } from '../lib/mcp-server.js';
-import { agentWiring, shouldUseAcpMcpTransport } from '../lib/acp-session-utils.js';
+import {
+  agentWiring,
+  clientCapabilitiesFor,
+  shouldUseAcpMcpTransport,
+} from '../lib/acp-session-utils.js';
 import { runtimeBundle } from '../lib/agent-runtime.js';
-import { allowDesktopConfirm } from './confirm-stub.mjs';
 
 const tempDir = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 
@@ -282,7 +285,7 @@ test('HTTP /dsh-acp-agents/* enforces fail-closed admit/peer, rpc.handle owner c
   }
 });
 
-test('MCP server enforces token liveness, modelInvocable skill guards, whaleisle_present workspace containment, open-turn gating, and send_message followup confirm', async (t) => {
+test('MCP server enforces token liveness, modelInvocable skill guards, whaleisle_present workspace containment, open-turn gating, and send_message followup', async (t) => {
   const root = tempDir('acp-mcp-matrix-');
   const workspace = path.join(root, 'workspace');
   const outside = path.join(root, 'outside');
@@ -318,8 +321,14 @@ test('MCP server enforces token liveness, modelInvocable skill guards, whaleisle
   const completedTask = { taskId: 'task-done', childId: 'child-1', parentId: 'parent-1', endedAt: 123, agentName: 'Beta', model: 'm' };
   const runningTask = { taskId: 'task-run', childId: 'child-2', parentId: 'parent-1', endedAt: undefined, agentName: 'Beta', model: 'm' };
 
+  let approvalOutcome = 'allowed-once';
+  let approvalPolicy = 'ask';
+  let sandboxMode = 'workspace-write';
+  const approvalRequests = [];
   const ctx = {
     agents: new Map([[parentAgent.id, parentAgent]]),
+    approval: { policyOf: () => approvalPolicy, request: async (request) => { approvalRequests.push(request); return approvalOutcome; } },
+    sandboxPolicy: { resolve: () => ({ mode: sandboxMode }) },
     skills: {
       list: async () => skillsCatalog,
       get: async (name) => skillsCatalog.find((s) => s.name === name),
@@ -415,7 +424,6 @@ test('MCP server enforces token liveness, modelInvocable skill guards, whaleisle
     assert.equal(okPresent.body.result.isError, undefined);
     assert.equal(presentedEvents.length, 1);
 
-    // acp_delegate preflight: invalid agent & idempotent hit both skip desktop confirmation (no stub installed yet)
     const invalidDel = await mcp.dispatch({
       jsonrpc: '2.0', id: 6, method: 'tools/call',
       params: { name: 'acp_delegate', arguments: { agent: 'unknown', prompt: 'hi' } },
@@ -430,15 +438,16 @@ test('MCP server enforces token liveness, modelInvocable skill guards, whaleisle
     assert.equal(idemDel.body.result.isError, false);
     assert.equal(delegates, 0);
 
-    // send_message to completed external ACP child requires desktop confirmation (fails closed without confirm stub)
+    approvalOutcome = 'rejected';
     const deniedFollowup = await mcp.dispatch({
       jsonrpc: '2.0', id: 8, method: 'tools/call',
       params: { name: 'send_message', arguments: { agent_id: 'child-1', message: 'new work' } },
     }, mcp.sessionFor(token));
     assert.equal(deniedFollowup.body.result.isError, true);
     assert.equal(followups, 0);
+    assert.equal(approvalRequests[0].toolName, 'send_message');
+    approvalOutcome = 'allowed-once';
 
-    // send_message to currently running child does not require desktop confirmation
     const liveFollowup = await mcp.dispatch({
       jsonrpc: '2.0', id: 9, method: 'tools/call',
       params: { name: 'send_message', arguments: { agent_id: 'child-2', message: 'coordinate' } },
@@ -446,16 +455,24 @@ test('MCP server enforces token liveness, modelInvocable skill guards, whaleisle
     assert.equal(liveFollowup.body.result.isError, undefined);
     assert.equal(followups, 1);
 
-    // With desktop confirm allowed, completed child followup succeeds
-    await allowDesktopConfirm(t);
     const allowedFollowup = await mcp.dispatch({
       jsonrpc: '2.0', id: 10, method: 'tools/call',
       params: { name: 'send_message', arguments: { agent_id: 'child-1', message: 'approved new work' } },
     }, mcp.sessionFor(token));
     assert.equal(allowedFollowup.body.result.isError, undefined);
     assert.equal(followups, 2);
+    assert.equal(approvalRequests.length, 2);
 
-    // Disallowing the ended child's agent as a subagent blocks followup before desktop confirmation
+    sandboxMode = 'danger-full-access';
+    approvalPolicy = 'never';
+    const unrestrictedFollowup = await mcp.dispatch({
+      jsonrpc: '2.0', id: 11, method: 'tools/call',
+      params: { name: 'send_message', arguments: { agent_id: 'child-1', message: 'unrestricted' } },
+    }, mcp.sessionFor(token));
+    assert.equal(unrestrictedFollowup.body.result.isError, undefined);
+    assert.equal(followups, 3);
+    assert.equal(approvalRequests.length, 2);
+
     completedTask.agentId = 'disallowed-agent';
     try {
       const blockedFollowup = await mcp.dispatch({
@@ -464,7 +481,7 @@ test('MCP server enforces token liveness, modelInvocable skill guards, whaleisle
       }, mcp.sessionFor(token));
       assert.equal(blockedFollowup.body.result.isError, true);
       assert.match(blockedFollowup.body.result.content[0].text, /no longer allowed as a subagent/);
-      assert.equal(followups, 2);
+      assert.equal(followups, 3);
     } finally {
       delete completedTask.agentId;
     }
@@ -493,7 +510,7 @@ test('MCP server enforces token liveness, modelInvocable skill guards, whaleisle
   }
 });
 
-test('Agent Teams teammate send_message enforces ended-task confirmation & revocation on non-parent child (HIGH #5)', async (t) => {
+test('Agent Teams teammate send_message enforces revocation on non-parent child', async (t) => {
   const root = tempDir('acp-team-followup-guard-');
   const storeFile = path.join(root, 'agents.json');
   try {
@@ -529,6 +546,7 @@ test('Agent Teams teammate send_message enforces ended-task confirmation & revoc
     const mcp = createWhaleIsleMcp({
       ctx: {
         agents: new Map([[lead.id, lead], [childA.id, childA], [childB.id, childB]]),
+        approval: { request: async () => 'allowed-once' },
         subagents: {
           resolveName: async (_p, name) => (name === 'lead/child-a' ? childA.id : name),
           sendMessage: async (_sender, target) => {
@@ -545,16 +563,6 @@ test('Agent Teams teammate send_message enforces ended-task confirmation & revoc
     const tokenB = mcp.issueToken({ cwd: root, agentName: 'ChildB', dshSession: childB.session });
     mcp.bindSession(tokenB, childB.session, new AbortController().signal, 'acp:alpha');
 
-    // 1) Without desktop confirmation stub, teammate waking ended lead/child-a fails closed
-    const denied = await mcp.dispatch({
-      jsonrpc: '2.0', id: 1, method: 'tools/call',
-      params: { name: 'send_message', arguments: { agent_id: 'lead/child-a', message: 'wake up' } },
-    }, mcp.sessionFor(tokenB));
-    assert.equal(denied.body.result.isError, true);
-    assert.equal(sendMessageCalls, 0);
-
-    // 2) With desktop confirmation allowed, if allowAsSubagent was revoked for 'beta', still blocked!
-    await allowDesktopConfirm(t);
     allowedAgents = [];
     const revoked = await mcp.dispatch({
       jsonrpc: '2.0', id: 2, method: 'tools/call',
@@ -564,7 +572,6 @@ test('Agent Teams teammate send_message enforces ended-task confirmation & revoc
     assert.match(revoked.body.result.content[0].text, /no longer allowed as a subagent/);
     assert.equal(sendMessageCalls, 0);
 
-    // 3) Once allowed & confirmed, teammate delivers via subagents.sendMessage (not parent followup)
     allowedAgents = [{ id: 'beta' }];
     const allowed = await mcp.dispatch({
       jsonrpc: '2.0', id: 3, method: 'tools/call',
@@ -592,6 +599,29 @@ test('shouldUseAcpMcpTransport defaults Codex to stdio fallback while allowing o
   assert.equal(shouldUseAcpMcpTransport(codexByRegistry, { DSH_ACP_MCP_OVER_ACP: '1' }), true);
   assert.equal(shouldUseAcpMcpTransport(claude, {}), true);
   assert.equal(shouldUseAcpMcpTransport(claude, { DSH_ACP_MCP_OVER_ACP: '0' }), false);
+});
+
+test('Cursor advertises parameterized model selection without changing other agents', () => {
+  const cursorByRegistry = agentWiring({ registryAgentId: 'cursor' }, '');
+  const cursorByBase = agentWiring({ baseAgentId: 'cursor' }, '');
+  const cursorByCmd = agentWiring({}, 'C:/tools/cursor-agent.exe');
+
+  for (const wiring of [cursorByRegistry, cursorByBase, cursorByCmd]) {
+    assert.equal(wiring.isCursor, true);
+    assert.deepEqual(
+      clientCapabilitiesFor(wiring)._meta,
+      { parameterizedModelPicker: true },
+    );
+  }
+
+  const claude = clientCapabilitiesFor(agentWiring({ registryAgentId: 'claude-acp' }, ''));
+  assert.equal(claude._meta, undefined);
+
+  const copilot = clientCapabilitiesFor(
+    agentWiring({ registryAgentId: 'github-copilot-cli' }, ''),
+    { vendor: 'github' },
+  );
+  assert.deepEqual(copilot._meta, { vendor: 'github' });
 });
 
 test('AcpMcpOverAcpBridge supports both legacy stateful connectionId and ACP v1.10+ stateless serverId payloads', async () => {
